@@ -3,8 +3,13 @@ import { spawnSync } from 'node:child_process';
 import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 
 type EnvVar = { name: string; value?: string; valueFrom?: { secretKeyRef?: { name: string; key: string } } };
+type Container = { name: string; env: EnvVar[] };
+type Peer = { podSelector?: { matchLabels?: Record<string, string>; matchExpressions?: { key: string; operator: string; values: string[] }[] } };
+type IngressRule = { ports?: { port: number | string; protocol?: string }[]; from?: Peer[] };
+type MongoWorkload = { kind: string; spec: { template: { metadata: { labels: Record<string, string> }; spec: { containers: Container[] } } } };
 const run = (program: string, args: string[]) => {
   const result = spawnSync(program, args, { encoding: 'utf8', maxBuffer: 20 * 1024 * 1024 });
   assert.equal(result.status, 0, result.stderr);
@@ -21,6 +26,22 @@ redis:
 `);
 const render = (path: string, args: string[] = []) => run('helm', ['template', 'novu', path, '-n', 'novu', '-f', fixture, ...args]);
 const parse = (output: string) => output.split(/^---\s*$/m).map((document) => Bun.YAML.parse(document) as any).filter(Boolean);
+const mongoWorkload = (objects: unknown[]): MongoWorkload => {
+  const workload = objects.find((object): object is MongoWorkload => {
+    const item = object as MongoWorkload;
+    return ['Deployment', 'StatefulSet'].includes(item.kind)
+      && item.spec?.template?.metadata?.labels?.['app.kubernetes.io/instance'] === 'novu'
+      && item.spec.template.metadata.labels['app.kubernetes.io/name'] === 'mongodb'
+      && item.spec.template.spec?.containers?.some((container) => container.name === 'mongodb');
+  });
+  assert.ok(workload, 'MongoDB workload must exist');
+  return workload;
+};
+const mongoContainer = (objects: unknown[]): Container => {
+  const container = mongoWorkload(objects).spec.template.spec.containers.find((item) => item.name === 'mongodb');
+  assert.ok(container, 'MongoDB container must exist');
+  return container;
+};
 try {
   const archive = spawnSync('git', ['archive', 'b8ed8a841a4c113677d5d2dd20833f40b85de3c0', 'charts/novu'], { maxBuffer: 20 * 1024 * 1024 });
   assert.equal(archive.status, 0);
@@ -30,9 +51,19 @@ try {
   const migrated = ['--set-string', 'upgrade.migratedOperationId=eu-staging-upgrade'];
   const freshInstall = ['--set', 'upgrade.freshInstall=true'];
   const withoutDatastoreChanges = (output: string) => {
-    const objects = parse(output).filter((item) => !(item.kind === 'NetworkPolicy' && ['novu-mongodb', 'novu-redis'].includes(item.metadata.name)));
-    const mongo = objects.find((item) => item.kind === 'StatefulSet' && item.metadata.name === 'novu-mongodb');
-    const container = mongo.spec.template.spec.containers.find((item: any) => item.name === 'mongodb');
+    const objects = parse(output);
+    for (const [name, port] of [['mongodb', 27017], ['redis', 6379]] as const) {
+      const policy = objects.find((item) => item.kind === 'NetworkPolicy' && item.metadata.name === `novu-${name}`);
+      assert.ok(policy);
+      const ingress: IngressRule[] = policy.spec.ingress;
+      delete ingress[0].from;
+      const extraIndex = ingress.findIndex((rule) => isDeepStrictEqual(rule, {
+        ports: [{ port }],
+        from: [{ podSelector: { matchLabels: { app: 'novu' }, matchExpressions: [{ key: 'component', operator: 'In', values: ['api', 'worker', 'ws'] }] } }],
+      }));
+      if (extraIndex !== -1) ingress.splice(extraIndex, 1);
+    }
+    const container = mongoContainer(objects);
     container.env = container.env.filter((item: EnvVar) => item.name !== 'MONGODB_EXTRA_FLAGS');
     return objects;
   };
@@ -61,10 +92,11 @@ try {
     for (const [name, port] of [['mongodb', 27017], ['redis', 6379]] as const) {
       const policy = rendered.find((item) => item.kind === 'NetworkPolicy' && item.metadata.name === `novu-${name}`);
       assert.ok(policy);
-      const rules = policy.spec.ingress.filter((rule: any) => !rule.ports || rule.ports.some((entry: any) => entry.port === port));
+      const ingress: IngressRule[] = policy.spec.ingress;
+      const rules = ingress.filter((rule) => !rule.ports || rule.ports.some((entry) => entry.port === port));
       assert.equal(rules.length, 2);
       for (const rule of rules) assert.ok(rule.from?.length, `${name}: every datastore ingress rule must restrict its peers`);
-      const peers = rules.flatMap((rule: any) => rule.from);
+      const peers = rules.flatMap((rule) => rule.from ?? []);
       const self = { 'app.kubernetes.io/instance': 'novu', 'app.kubernetes.io/name': name, ...(name === 'mongodb' ? { 'app.kubernetes.io/component': 'mongodb' } : {}) };
       const selfPeer = { podSelector: { matchLabels: self } };
       const clientPeer = { podSelector: { matchLabels: { [`novu-${name}-client`]: 'true' } } };
@@ -77,14 +109,13 @@ try {
       for (const job of jobs) {
         assert.equal(job.spec.template.metadata.labels[`novu-${name}-client`], 'true');
       }
-      console.log(Bun.YAML.stringify({ kind: policy.kind, metadata: policy.metadata, spec: policy.spec }));
-      if (jobs.length) console.log(Bun.YAML.stringify({ kind: 'Job', metadata: { name: jobs[0].metadata.name }, podLabels: jobs[0].spec.template.metadata.labels }));
     }
-    const mongo = rendered.find((item) => item.kind === 'StatefulSet' && item.metadata.name === 'novu-mongodb');
-    const container = mongo.spec.template.spec.containers.find((item: any) => item.name === 'mongodb');
+    const container = mongoContainer(rendered);
     assert.equal(container.env.find((item: EnvVar) => item.name === 'MONGODB_EXTRA_FLAGS')?.value, '--networkMessageCompressors=snappy,zstd');
-    console.log(Bun.YAML.stringify({ kind: mongo.kind, metadata: { name: mongo.metadata.name }, env: container.env.filter((item: EnvVar) => item.name === 'MONGODB_EXTRA_FLAGS') }));
   }
+  const statefulMongo = parse(render('charts/novu', [...migrated, '--set', 'mongodb.useStatefulSet=true']));
+  assert.equal(mongoWorkload(statefulMongo).kind, 'StatefulSet');
+  assert.equal(mongoContainer(statefulMongo).env.find((item) => item.name === 'MONGODB_EXTRA_FLAGS')?.value, '--networkMessageCompressors=snappy,zstd');
   const deployments = parse(render('charts/novu', migrated)).filter((item) => item.kind === 'Deployment');
   for (const component of ['api', 'worker', 'ws', 'dashboard']) {
     const deployment = deployments.find((item) => item.metadata.name === `novu-${component}`);
