@@ -50,10 +50,11 @@ try {
   cpSync('charts/novu/charts', join(scratch, 'charts/novu/charts'), { recursive: true });
   const migrated = ['--set-string', 'upgrade.migratedOperationId=eu-staging-upgrade'];
   const freshInstall = ['--set', 'upgrade.freshInstall=true'];
+  const policyName = (name: string) => name === 'mongodb' ? 'novu-mongodb-mongodb' : 'novu-redis';
   const withoutDatastoreChanges = (output: string) => {
     const objects = parse(output);
     for (const [name, port] of [['mongodb', 27017], ['redis', 6379]] as const) {
-      const policy = objects.find((item) => item.kind === 'NetworkPolicy' && item.metadata.name === `novu-${name}`);
+      const policy = objects.find((item) => item.kind === 'NetworkPolicy' && item.metadata.name === policyName(name));
       assert.ok(policy);
       const ingress: IngressRule[] = policy.spec.ingress;
       delete ingress[0].from;
@@ -87,10 +88,10 @@ try {
     [...migrated, ...freshInstall],
   ]) reject(invalid);
   const enabled = ['--set-string', 'upgrade.deployEnv=staging', '--set-string', 'upgrade.bucket=proda-staging-636c0f80-novu-upgrade', '--set', 'upgrade.enabled=true', '--set', 'global.env.mongodb.autoCreateIndexes=false', '--set-string', `upgrade.image=example.invalid/runner@sha256:${'a'.repeat(64)}`, '--set-string', 'upgrade.operationId=eu-staging-upgrade', '--set-string', 'upgrade.attemptId=rehearsal-one', '--set-string', `upgrade.syncRevision=${'b'.repeat(40)}`, '--set-string', 'upgrade.smoke.subscriberId=fixture-subscriber', '--set-string', 'upgrade.smoke.applicationIdentifier=fixture-application', '--set-string', 'upgrade.smoke.apiKeySecretName=fixture-smoke'];
-  for (const values of [migrated, enabled]) {
+  for (const values of [migrated, freshInstall, enabled]) {
     const rendered = parse(render('charts/novu', values));
     for (const [name, port] of [['mongodb', 27017], ['redis', 6379]] as const) {
-      const policy = rendered.find((item) => item.kind === 'NetworkPolicy' && item.metadata.name === `novu-${name}`);
+      const policy = rendered.find((item) => item.kind === 'NetworkPolicy' && item.metadata.name === policyName(name));
       assert.ok(policy);
       const ingress: IngressRule[] = policy.spec.ingress;
       const rules = ingress.filter((rule) => !rule.ports || rule.ports.some((entry) => entry.port === port));
