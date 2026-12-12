@@ -3,8 +3,13 @@ import { spawnSync } from 'node:child_process';
 import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 
 type EnvVar = { name: string; value?: string; valueFrom?: { secretKeyRef?: { name: string; key: string } } };
+type Container = { name: string; env: EnvVar[] };
+type Peer = { podSelector?: { matchLabels?: Record<string, string>; matchExpressions?: { key: string; operator: string; values: string[] }[] } };
+type IngressRule = { ports?: { port: number | string; protocol?: string }[]; from?: Peer[] };
+type MongoWorkload = { kind: string; spec: { template: { metadata: { labels: Record<string, string> }; spec: { containers: Container[] } } } };
 const run = (program: string, args: string[]) => {
   const result = spawnSync(program, args, { encoding: 'utf8', maxBuffer: 20 * 1024 * 1024 });
   assert.equal(result.status, 0, result.stderr);
@@ -20,6 +25,23 @@ redis:
     password: render-test-only
 `);
 const render = (path: string, args: string[] = []) => run('helm', ['template', 'novu', path, '-n', 'novu', '-f', fixture, ...args]);
+const parse = (output: string) => output.split(/^---\s*$/m).map((document) => Bun.YAML.parse(document) as any).filter(Boolean);
+const mongoWorkload = (objects: unknown[]): MongoWorkload => {
+  const workload = objects.find((object): object is MongoWorkload => {
+    const item = object as MongoWorkload;
+    return ['Deployment', 'StatefulSet'].includes(item.kind)
+      && item.spec?.template?.metadata?.labels?.['app.kubernetes.io/instance'] === 'novu'
+      && item.spec.template.metadata.labels['app.kubernetes.io/name'] === 'mongodb'
+      && item.spec.template.spec?.containers?.some((container) => container.name === 'mongodb');
+  });
+  assert.ok(workload, 'MongoDB workload must exist');
+  return workload;
+};
+const mongoContainer = (objects: unknown[]): Container => {
+  const container = mongoWorkload(objects).spec.template.spec.containers.find((item) => item.name === 'mongodb');
+  assert.ok(container, 'MongoDB container must exist');
+  return container;
+};
 try {
   const archive = spawnSync('git', ['archive', 'b8ed8a841a4c113677d5d2dd20833f40b85de3c0', 'charts/novu'], { maxBuffer: 20 * 1024 * 1024 });
   assert.equal(archive.status, 0);
@@ -28,9 +50,27 @@ try {
   cpSync('charts/novu/charts', join(scratch, 'charts/novu/charts'), { recursive: true });
   const migrated = ['--set-string', 'upgrade.migratedOperationId=eu-staging-upgrade'];
   const freshInstall = ['--set', 'upgrade.freshInstall=true'];
-  const baseline = render(join(scratch, 'charts/novu'));
-  assert.equal(render('charts/novu', migrated), baseline, 'Acknowledged migrated render must equal PR #5 byte for byte');
-  assert.equal(render('charts/novu', freshInstall), baseline, 'Acknowledged fresh install must preserve workloads');
+  const policyName = (name: string) => name === 'mongodb' ? 'novu-mongodb-mongodb' : 'novu-redis';
+  const withoutDatastoreChanges = (output: string) => {
+    const objects = parse(output);
+    for (const [name, port] of [['mongodb', 27017], ['redis', 6379]] as const) {
+      const policy = objects.find((item) => item.kind === 'NetworkPolicy' && item.metadata.name === policyName(name));
+      assert.ok(policy);
+      const ingress: IngressRule[] = policy.spec.ingress;
+      delete ingress[0].from;
+      const extraIndex = ingress.findIndex((rule) => isDeepStrictEqual(rule, {
+        ports: [{ port }],
+        from: [{ podSelector: { matchLabels: { app: 'novu' }, matchExpressions: [{ key: 'component', operator: 'In', values: ['api', 'worker', 'ws'] }] } }],
+      }));
+      if (extraIndex !== -1) ingress.splice(extraIndex, 1);
+    }
+    const container = mongoContainer(objects);
+    container.env = container.env.filter((item: EnvVar) => item.name !== 'MONGODB_EXTRA_FLAGS');
+    return objects;
+  };
+  const baseline = withoutDatastoreChanges(render(join(scratch, 'charts/novu')));
+  assert.deepEqual(withoutDatastoreChanges(render('charts/novu', migrated)), baseline, 'Acknowledged migrated render preserves other workloads');
+  assert.deepEqual(withoutDatastoreChanges(render('charts/novu', freshInstall)), baseline, 'Acknowledged fresh install preserves other workloads');
   const reject = (values: string[], message?: RegExp) => {
     const result = spawnSync('helm', ['template', 'novu', 'charts/novu', '-n', 'novu', '-f', fixture, ...values], { encoding: 'utf8' });
     assert.notEqual(result.status, 0, `Expected render rejection: ${values.join(' ')}`);
@@ -48,7 +88,42 @@ try {
     [...migrated, ...freshInstall],
   ]) reject(invalid);
   const enabled = ['--set-string', 'upgrade.deployEnv=staging', '--set-string', 'upgrade.bucket=proda-staging-636c0f80-novu-upgrade', '--set', 'upgrade.enabled=true', '--set', 'global.env.mongodb.autoCreateIndexes=false', '--set-string', `upgrade.image=example.invalid/runner@sha256:${'a'.repeat(64)}`, '--set-string', 'upgrade.operationId=eu-staging-upgrade', '--set-string', 'upgrade.attemptId=rehearsal-one', '--set-string', `upgrade.syncRevision=${'b'.repeat(40)}`, '--set-string', 'upgrade.smoke.subscriberId=fixture-subscriber', '--set-string', 'upgrade.smoke.applicationIdentifier=fixture-application', '--set-string', 'upgrade.smoke.apiKeySecretName=fixture-smoke'];
-  const parse = (output: string) => output.split(/^---\s*$/m).map((document) => Bun.YAML.parse(document) as any).filter(Boolean);
+  for (const values of [migrated, freshInstall, enabled]) {
+    const rendered = parse(render('charts/novu', values));
+    for (const [name, port] of [['mongodb', 27017], ['redis', 6379]] as const) {
+      const policy = rendered.find((item) => item.kind === 'NetworkPolicy' && item.metadata.name === policyName(name));
+      assert.ok(policy);
+      const ingress: IngressRule[] = policy.spec.ingress;
+      const rules = ingress.filter((rule) => !rule.ports || rule.ports.some((entry) => entry.port === port));
+      assert.equal(rules.length, 2);
+      for (const rule of rules) assert.ok(rule.from?.length, `${name}: every datastore ingress rule must restrict its peers`);
+      const peers = rules.flatMap((rule) => rule.from ?? []);
+      const self = { 'app.kubernetes.io/instance': 'novu', 'app.kubernetes.io/name': name, ...(name === 'mongodb' ? { 'app.kubernetes.io/component': 'mongodb' } : {}) };
+      const selfPeer = { podSelector: { matchLabels: self } };
+      const clientPeer = { podSelector: { matchLabels: { [`novu-${name}-client`]: 'true' } } };
+      assert.deepEqual(peers, [
+        ...(name === 'mongodb' ? [selfPeer, clientPeer] : [clientPeer, selfPeer]),
+        { podSelector: { matchLabels: { app: 'novu' }, matchExpressions: [{ key: 'component', operator: 'In', values: ['api', 'worker', 'ws'] }] } },
+      ]);
+      const jobs = rendered.filter((item) => item.kind === 'Job' && item.metadata.name.startsWith('novu-upgrade-'));
+      if (values === enabled) assert.ok(jobs.length);
+      for (const job of jobs) {
+        assert.equal(job.spec.template.metadata.labels[`novu-${name}-client`], 'true');
+      }
+    }
+    const container = mongoContainer(rendered);
+    assert.equal(container.env.find((item: EnvVar) => item.name === 'MONGODB_EXTRA_FLAGS')?.value, '--networkMessageCompressors=snappy,zstd');
+  }
+  const statefulMongo = parse(render('charts/novu', [...migrated, '--set', 'mongodb.useStatefulSet=true']));
+  assert.equal(mongoWorkload(statefulMongo).kind, 'StatefulSet');
+  assert.equal(mongoContainer(statefulMongo).env.find((item) => item.name === 'MONGODB_EXTRA_FLAGS')?.value, '--networkMessageCompressors=snappy,zstd');
+  const deployments = parse(render('charts/novu', migrated)).filter((item) => item.kind === 'Deployment');
+  for (const component of ['api', 'worker', 'ws', 'dashboard']) {
+    const deployment = deployments.find((item) => item.metadata.name === `novu-${component}`);
+    assert.deepEqual({ app: deployment.spec.template.metadata.labels.app, component: deployment.spec.template.metadata.labels.component }, { app: 'novu', component });
+    assert.equal(deployment.spec.template.metadata.labels['novu-mongodb-client'], undefined);
+    assert.equal(deployment.spec.template.metadata.labels['novu-redis-client'], undefined);
+  }
   const ingressValues = ['--set', 'ingress.enabled=true', '--set', 'ingress.host=example.test', '--set', 'ingress.tls.secretName=novu-tls'];
   for (const [subdomain, extra, secretName] of [
     ['dashboard', [], 'dashboard.novu-tls'],
@@ -149,6 +224,8 @@ try {
   const baselineJobs = upgradeJobs(parse(render(join(base, 'charts/novu'), baseValues)));
   const compatibleJobs = structuredClone(jobs);
   for (const job of compatibleJobs) {
+    delete job.spec.template.metadata.labels['novu-mongodb-client'];
+    delete job.spec.template.metadata.labels['novu-redis-client'];
     const env: EnvVar[] = job.spec.template.spec.containers[0].env;
     job.spec.template.spec.containers[0].env = env.filter((item) => !['DEPLOY_ENV', 'MIN_WORKFLOWS'].includes(item.name));
   }

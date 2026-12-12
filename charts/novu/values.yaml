@@ -105,6 +105,19 @@ global:
 
 redis:
   enabled: true
+  networkPolicy:
+    allowExternal: false
+    extraIngress:
+      - ports:
+          - port: 6379
+        from:
+          - podSelector:
+              matchLabels:
+                app: novu
+              matchExpressions:
+                - key: component
+                  operator: In
+                  values: [api, worker, ws]
   image:
     registry: docker.io
     repository: bitnamilegacy/redis
@@ -113,6 +126,21 @@ redis:
 
 mongodb:
   enabled: true
+  networkPolicy:
+    allowExternal: false
+    extraIngress:
+      - ports:
+          - port: 27017
+        from:
+          - podSelector:
+              matchLabels:
+                app: novu
+              matchExpressions:
+                - key: component
+                  operator: In
+                  values: [api, worker, ws]
+  extraFlags:
+    - --networkMessageCompressors=snappy,zstd
   image:
     registry: docker.io
     repository: bitnamilegacy/mongodb

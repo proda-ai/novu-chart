@@ -80,6 +80,8 @@ spec:
   template:
     metadata:
       labels:
+        novu-mongodb-client: "true"
+        novu-redis-client: "true"
         tags.datadoghq.com/env: {{ $deployEnv | quote }}
         tags.datadoghq.com/service: novu-upgrade
       annotations:
