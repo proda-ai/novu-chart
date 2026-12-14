@@ -120,7 +120,8 @@ redis:
                   values: [api, worker, ws]
   image:
     registry: docker.io
-    repository: bitnamilegacy/redis
+    repository: library/redis
+    tag: 7.4.12-bookworm
   replica:
     replicaCount: 1
 

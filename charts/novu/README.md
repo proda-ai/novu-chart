@@ -71,6 +71,14 @@ ingress:
 
 By default, Novu uses ephemeral MongoDB and Redis. To enable persistence, configure `persistence` settings in [`values.yaml`](values.yaml).
 
+### Redis upgrades and rollback
+
+The chart uses `docker.io/library/redis:7.4.12-bookworm`. Redis 20.13.4 supplies the mounted startup and health scripts and configuration; they invoke `redis-server` and `redis-cli` from the official image. The existing UID 1001, `/data` mount, AOF configuration, secret, services, policies and PVC names remain in place. The image entrypoint is bypassed by the chart's explicit command. Before rollout, confirm this compatibility in staging as part of AI-11343.
+
+Before upgrading, record the current chart revision, Redis image, PVC identity and a verified restorable backup or snapshot. Record representative existing key names and values without exposing sensitive data. After upgrading staging, confirm the same PVC is mounted at `/data`, the Redis pod is ready, and an authenticated `redis-cli` can read those existing keys. Check Novu health and restart the pod, then repeat the authenticated reads and health checks to confirm persistence. Do not write credentials into shell history or logs.
+
+For rollback, stop writes and restore the verified pre-upgrade backup if the newer Redis has written data that the previous image cannot read; otherwise retain the existing claim. Roll back to the recorded chart revision with its original values and secret references, verify the mounted PVC and data, and confirm authentication and Novu health before resuming writes. Do not delete or replace the claim. If verification shows that migration, a replacement volume or weaker controls are necessary, stop and seek a separate decision before proceeding.
+
 ## 📦 Image Tags
 
 | Component | Default Image Tag   |

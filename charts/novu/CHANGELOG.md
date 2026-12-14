@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.1
+
+* Use Docker Official Redis 7.4.12-bookworm with the existing Redis chart startup, persistence and access configuration.
+
 ## [0.2.1](https://github.com/Nova-Edge/novu-chart/compare/novu-v0.2.0...novu-v0.2.1) (2025-08-13)
 
 

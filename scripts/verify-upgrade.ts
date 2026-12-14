@@ -53,6 +53,12 @@ try {
   const policyName = (name: string) => name === 'mongodb' ? 'novu-mongodb-mongodb' : 'novu-redis';
   const withoutDatastoreChanges = (output: string) => {
     const objects = parse(output);
+    const normalizeChartLabels = (value: any): void => {
+      if (!value || typeof value !== 'object') return;
+      if (typeof value['helm.sh/chart'] === 'string' && value['helm.sh/chart'].startsWith('novu-')) value['helm.sh/chart'] = '<novu-chart>';
+      for (const child of Object.values(value)) normalizeChartLabels(child);
+    };
+    normalizeChartLabels(objects);
     for (const [name, port] of [['mongodb', 27017], ['redis', 6379]] as const) {
       const policy = objects.find((item) => item.kind === 'NetworkPolicy' && item.metadata.name === policyName(name));
       assert.ok(policy);
@@ -64,6 +70,10 @@ try {
       }));
       if (extraIndex !== -1) ingress.splice(extraIndex, 1);
     }
+    const redis = objects.find((item) => item.kind === 'StatefulSet' && item.metadata.name === 'novu-redis-master');
+    if (redis) redis.spec.template.spec.containers.find((item: any) => item.name === 'redis').image = '<redis-image>';
+    const replicas = objects.find((item) => item.kind === 'StatefulSet' && item.metadata.name === 'novu-redis-replicas');
+    if (replicas) replicas.spec.template.spec.containers.find((item: any) => item.name === 'redis').image = '<redis-image>';
     const container = mongoContainer(objects);
     container.env = container.env.filter((item: EnvVar) => item.name !== 'MONGODB_EXTRA_FLAGS');
     return objects;
@@ -113,6 +123,37 @@ try {
     }
     const container = mongoContainer(rendered);
     assert.equal(container.env.find((item: EnvVar) => item.name === 'MONGODB_EXTRA_FLAGS')?.value, '--networkMessageCompressors=snappy,zstd');
+  }
+  // Redis settings mirror the four Argo environment values; credentials above are synthetic.
+  for (const [region, storageClass, existingClaim] of [
+    ['staging', 'hyperdisk-balanced', 'novu-redis-data-hyperdisk-balanced'],
+    ['us-staging', 'standard-rwo', ''],
+    ['production', 'hyperdisk-balanced', ''],
+    ['us-production', 'standard-rwo', ''],
+  ] as const) {
+    const args = [...migrated, '--set', 'redis.replica.replicaCount=0', '--set', `redis.master.persistence.storageClass=${storageClass}`];
+    if (existingClaim) args.push('--set', `redis.master.persistence.existingClaim=${existingClaim}`, '--set', 'redis.secretChecksumAnnotations=false');
+    else args.push('--set', 'redis.master.persistence.size=10Gi', '--set', `redis.replica.persistence.storageClass=${storageClass}`, '--set', 'redis.replica.persistence.size=10Gi');
+    const objects = parse(render('charts/novu', args));
+    const master = objects.find((item) => item.kind === 'StatefulSet' && item.metadata.name === 'novu-redis-master');
+    assert.ok(master, region);
+    const redis = master.spec.template.spec.containers.find((item: any) => item.name === 'redis');
+    assert.equal(redis.image, 'docker.io/library/redis:7.4.12-bookworm');
+    assert.deepEqual(redis.command, ['/bin/bash']);
+    assert.deepEqual(redis.args, ['-ec', '/opt/bitnami/scripts/start-scripts/start-master.sh']);
+    assert.equal(redis.volumeMounts.find((mount: any) => mount.name === 'redis-data').mountPath, '/data');
+    assert.equal(redis.securityContext.runAsUser, 1001);
+    assert.equal(redis.securityContext.readOnlyRootFilesystem, true);
+    assert.ok(redis.livenessProbe.exec && redis.readinessProbe.exec);
+    assert.equal(redis.env.find((env: EnvVar) => env.name === 'REDIS_PASSWORD_FILE')?.value, '/opt/bitnami/redis/secrets/redis-password');
+    assert.equal(master.spec.template.spec.volumes.find((volume: any) => volume.name === 'redis-password').secret.secretName, 'novu-redis');
+    assert.equal(objects.find((item) => item.kind === 'StatefulSet' && item.metadata.name === 'novu-redis-replicas')?.spec.replicas, 0);
+    if (existingClaim) assert.equal(master.spec.template.spec.volumes.find((volume: any) => volume.name === 'redis-data').persistentVolumeClaim.claimName, existingClaim);
+    else {
+      const claim = master.spec.volumeClaimTemplates.find((item: any) => item.metadata.name === 'redis-data');
+      assert.equal(claim.spec.storageClassName, storageClass);
+      assert.equal(claim.spec.resources.requests.storage, '10Gi');
+    }
   }
   const statefulMongo = parse(render('charts/novu', [...migrated, '--set', 'mongodb.useStatefulSet=true']));
   assert.equal(mongoWorkload(statefulMongo).kind, 'StatefulSet');
