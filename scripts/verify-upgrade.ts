@@ -59,6 +59,13 @@ try {
   const withoutDatastoreChanges = (output: string) => {
     const objects = parse(output);
     normalizeChartLabels(objects);
+    // The secret checksum also includes its chart-version label. Compare the
+    // normalized Secret itself, while still requiring checksums on workloads.
+    for (const component of ['api', 'worker', 'ws']) {
+      const deployment = objects.find((item) => item.kind === 'Deployment' && item.metadata.name === `novu-${component}`);
+      assert.ok(deployment?.spec.template.metadata.annotations['checksum/secret']);
+      delete deployment.spec.template.metadata.annotations['checksum/secret'];
+    }
     for (const [name, port] of [['mongodb', 27017], ['redis', 6379]] as const) {
       const policy = objects.find((item) => item.kind === 'NetworkPolicy' && item.metadata.name === policyName(name));
       assert.ok(policy);
