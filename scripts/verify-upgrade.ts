@@ -51,13 +51,13 @@ try {
   const migrated = ['--set-string', 'upgrade.migratedOperationId=eu-staging-upgrade'];
   const freshInstall = ['--set', 'upgrade.freshInstall=true'];
   const policyName = (name: string) => name === 'mongodb' ? 'novu-mongodb-mongodb' : 'novu-redis';
+  const normalizeChartLabels = (value: any): void => {
+    if (!value || typeof value !== 'object') return;
+    if (typeof value['helm.sh/chart'] === 'string' && value['helm.sh/chart'].startsWith('novu-')) value['helm.sh/chart'] = '<novu-chart>';
+    for (const child of Object.values(value)) normalizeChartLabels(child);
+  };
   const withoutDatastoreChanges = (output: string) => {
     const objects = parse(output);
-    const normalizeChartLabels = (value: any): void => {
-      if (!value || typeof value !== 'object') return;
-      if (typeof value['helm.sh/chart'] === 'string' && value['helm.sh/chart'].startsWith('novu-')) value['helm.sh/chart'] = '<novu-chart>';
-      for (const child of Object.values(value)) normalizeChartLabels(child);
-    };
     normalizeChartLabels(objects);
     for (const [name, port] of [['mongodb', 27017], ['redis', 6379]] as const) {
       const policy = objects.find((item) => item.kind === 'NetworkPolicy' && item.metadata.name === policyName(name));
@@ -264,6 +264,8 @@ try {
   const baseValues = approved.filter((value, index) => !value.startsWith('upgrade.deployEnv=') && !(value === '--set-string' && approved[index + 1]?.startsWith('upgrade.deployEnv=')));
   const baselineJobs = upgradeJobs(parse(render(join(base, 'charts/novu'), baseValues)));
   const compatibleJobs = structuredClone(jobs);
+  normalizeChartLabels(baselineJobs);
+  normalizeChartLabels(compatibleJobs);
   for (const job of compatibleJobs) {
     delete job.spec.template.metadata.labels['novu-mongodb-client'];
     delete job.spec.template.metadata.labels['novu-redis-client'];
