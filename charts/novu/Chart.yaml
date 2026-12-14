@@ -2,7 +2,7 @@ apiVersion: v2
 name: novu
 description: Helm chart to deploy Novu, the open-source notification infrastructure
 type: application
-version: 0.3.0
+version: 0.3.1
 # renovate: image=ghcr.io/novuhq/novu/api
 appVersion: "3.19.0"
 home: https://github.com/nova-edge/novu-chart

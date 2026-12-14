@@ -7,6 +7,9 @@ import { isDeepStrictEqual } from 'node:util';
 
 type EnvVar = { name: string; value?: string; valueFrom?: { secretKeyRef?: { name: string; key: string } } };
 type Container = { name: string; env: EnvVar[] };
+type RedisContainer = Container & { image: string; volumeMounts: { name: string; mountPath: string }[] };
+type RedisVolume = { name: string; secret?: { secretName: string }; persistentVolumeClaim?: { claimName: string } };
+type RedisClaim = { metadata: { name: string }; spec: { storageClassName: string; resources: { requests: { storage: string } } } };
 type Peer = { podSelector?: { matchLabels?: Record<string, string>; matchExpressions?: { key: string; operator: string; values: string[] }[] } };
 type IngressRule = { ports?: { port: number | string; protocol?: string }[]; from?: Peer[] };
 type MongoWorkload = { kind: string; spec: { template: { metadata: { labels: Record<string, string> }; spec: { containers: Container[] } } } };
@@ -51,8 +54,22 @@ try {
   const migrated = ['--set-string', 'upgrade.migratedOperationId=eu-staging-upgrade'];
   const freshInstall = ['--set', 'upgrade.freshInstall=true'];
   const policyName = (name: string) => name === 'mongodb' ? 'novu-mongodb-mongodb' : 'novu-redis';
+  const normalizeChartLabels = (value: unknown): void => {
+    if (!value || typeof value !== 'object') return;
+    const object = value as Record<string, unknown>;
+    if (typeof object['helm.sh/chart'] === 'string' && object['helm.sh/chart'].startsWith('novu-')) object['helm.sh/chart'] = '<novu-chart>';
+    for (const child of Object.values(object)) normalizeChartLabels(child);
+  };
   const withoutDatastoreChanges = (output: string) => {
     const objects = parse(output);
+    normalizeChartLabels(objects);
+    // The secret checksum also includes its chart-version label. Compare the
+    // normalized Secret itself, while still requiring checksums on workloads.
+    for (const component of ['api', 'worker', 'ws']) {
+      const deployment = objects.find((item) => item.kind === 'Deployment' && item.metadata.name === `novu-${component}`);
+      assert.ok(deployment?.spec.template.metadata.annotations['checksum/secret']);
+      delete deployment.spec.template.metadata.annotations['checksum/secret'];
+    }
     for (const [name, port] of [['mongodb', 27017], ['redis', 6379]] as const) {
       const policy = objects.find((item) => item.kind === 'NetworkPolicy' && item.metadata.name === policyName(name));
       assert.ok(policy);
@@ -64,12 +81,22 @@ try {
       }));
       if (extraIndex !== -1) ingress.splice(extraIndex, 1);
     }
+    const redis = objects.find((item) => item.kind === 'StatefulSet' && item.metadata.name === 'novu-redis-master');
+    if (redis) redis.spec.template.spec.containers.find((item: RedisContainer) => item.name === 'redis').image = '<redis-image>';
+    const replicas = objects.find((item) => item.kind === 'StatefulSet' && item.metadata.name === 'novu-redis-replicas');
+    if (replicas) replicas.spec.template.spec.containers.find((item: RedisContainer) => item.name === 'redis').image = '<redis-image>';
     const container = mongoContainer(objects);
     container.env = container.env.filter((item: EnvVar) => item.name !== 'MONGODB_EXTRA_FLAGS');
     return objects;
   };
   const baseline = withoutDatastoreChanges(render(join(scratch, 'charts/novu')));
-  assert.deepEqual(withoutDatastoreChanges(render('charts/novu', migrated)), baseline, 'Acknowledged migrated render preserves other workloads');
+  const currentDefault = render('charts/novu', migrated);
+  const defaultReplicas = parse(currentDefault).find((item) => item.kind === 'StatefulSet' && item.metadata.name === 'novu-redis-replicas');
+  assert.ok(defaultReplicas, 'Default Redis replica StatefulSet must exist');
+  const defaultReplica = defaultReplicas.spec.template.spec.containers.find((item: RedisContainer) => item.name === 'redis');
+  assert.ok(defaultReplica, 'Default Redis replica container must exist');
+  assert.equal(defaultReplica.image, 'docker.io/library/redis:7.4.12-bookworm');
+  assert.deepEqual(withoutDatastoreChanges(currentDefault), baseline, 'Acknowledged migrated render preserves other workloads');
   assert.deepEqual(withoutDatastoreChanges(render('charts/novu', freshInstall)), baseline, 'Acknowledged fresh install preserves other workloads');
   const reject = (values: string[], message?: RegExp) => {
     const result = spawnSync('helm', ['template', 'novu', 'charts/novu', '-n', 'novu', '-f', fixture, ...values], { encoding: 'utf8' });
@@ -113,6 +140,39 @@ try {
     }
     const container = mongoContainer(rendered);
     assert.equal(container.env.find((item: EnvVar) => item.name === 'MONGODB_EXTRA_FLAGS')?.value, '--networkMessageCompressors=snappy,zstd');
+  }
+  // Redis settings mirror the four Argo environment values; credentials above are synthetic.
+  for (const [region, storageClass, existingClaim, secretChecksumAnnotations] of [
+    ['staging', 'hyperdisk-balanced', 'novu-redis-data-hyperdisk-balanced', false],
+    ['us-staging', 'standard-rwo', '', false],
+    ['production', 'hyperdisk-balanced', '', true],
+    ['us-production', 'standard-rwo', '', true],
+  ] as const) {
+    const args = [...migrated, '--set', 'redis.replica.replicaCount=0', '--set', `redis.master.persistence.storageClass=${storageClass}`];
+    if (!secretChecksumAnnotations) args.push('--set', 'redis.secretChecksumAnnotations=false');
+    if (existingClaim) args.push('--set', `redis.master.persistence.existingClaim=${existingClaim}`);
+    else args.push('--set', 'redis.master.persistence.size=10Gi', '--set', `redis.replica.persistence.storageClass=${storageClass}`, '--set', 'redis.replica.persistence.size=10Gi');
+    const objects = parse(render('charts/novu', args));
+    const master = objects.find((item) => item.kind === 'StatefulSet' && item.metadata.name === 'novu-redis-master');
+    assert.ok(master, region);
+    const redis = master.spec.template.spec.containers.find((item: RedisContainer) => item.name === 'redis');
+    assert.equal(redis.image, 'docker.io/library/redis:7.4.12-bookworm');
+    assert.deepEqual(redis.command, ['/bin/bash']);
+    assert.deepEqual(redis.args, ['-ec', '/opt/bitnami/scripts/start-scripts/start-master.sh']);
+    assert.equal(redis.volumeMounts.find((mount: { name: string; mountPath: string }) => mount.name === 'redis-data')?.mountPath, '/data');
+    assert.equal(redis.securityContext.runAsUser, 1001);
+    assert.equal(redis.securityContext.readOnlyRootFilesystem, true);
+    assert.ok(redis.livenessProbe.exec && redis.readinessProbe.exec);
+    assert.equal(redis.env.find((env: EnvVar) => env.name === 'REDIS_PASSWORD_FILE')?.value, '/opt/bitnami/redis/secrets/redis-password');
+    assert.equal(master.spec.template.spec.volumes.find((volume: RedisVolume) => volume.name === 'redis-password')?.secret?.secretName, 'novu-redis');
+    assert.equal(objects.find((item) => item.kind === 'StatefulSet' && item.metadata.name === 'novu-redis-replicas')?.spec.replicas, 0);
+    if (existingClaim) assert.equal(master.spec.template.spec.volumes.find((volume: RedisVolume) => volume.name === 'redis-data')?.persistentVolumeClaim?.claimName, existingClaim);
+    else {
+      const claim = master.spec.volumeClaimTemplates.find((item: RedisClaim) => item.metadata.name === 'redis-data');
+      assert.ok(claim, region);
+      assert.equal(claim.spec.storageClassName, storageClass);
+      assert.equal(claim.spec.resources.requests.storage, '10Gi');
+    }
   }
   const statefulMongo = parse(render('charts/novu', [...migrated, '--set', 'mongodb.useStatefulSet=true']));
   assert.equal(mongoWorkload(statefulMongo).kind, 'StatefulSet');
@@ -223,6 +283,8 @@ try {
   const baseValues = approved.filter((value, index) => !value.startsWith('upgrade.deployEnv=') && !(value === '--set-string' && approved[index + 1]?.startsWith('upgrade.deployEnv=')));
   const baselineJobs = upgradeJobs(parse(render(join(base, 'charts/novu'), baseValues)));
   const compatibleJobs = structuredClone(jobs);
+  normalizeChartLabels(baselineJobs);
+  normalizeChartLabels(compatibleJobs);
   for (const job of compatibleJobs) {
     delete job.spec.template.metadata.labels['novu-mongodb-client'];
     delete job.spec.template.metadata.labels['novu-redis-client'];
